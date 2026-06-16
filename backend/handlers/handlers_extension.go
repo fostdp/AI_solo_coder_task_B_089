@@ -12,6 +12,10 @@ import (
 	"plankroad-backend/modules/bus"
 	"plankroad-backend/modules/structural_simulator"
 	"plankroad-backend/modules/weathering_evaluator"
+	"plankroad-backend/pkg/era_comparator"
+	"plankroad-backend/pkg/form_comparator"
+	"plankroad-backend/pkg/retrofit_simulator"
+	"plankroad-backend/pkg/vr_plank_road"
 	"plankroad-backend/simulation"
 )
 
@@ -156,7 +160,7 @@ func (h *ExtensionHandler) CompareEra(c *gin.Context) {
 		return
 	}
 
-	comparison := simulation.CompareEra(site, sim, req.ModernBridgeType)
+	comparison := era_comparator.CompareEra(site, sim, req.ModernBridgeType)
 	c.JSON(http.StatusOK, comparison)
 }
 
@@ -223,7 +227,7 @@ func (h *ExtensionHandler) SimulateCFRPReinforcement(c *gin.Context) {
 	var cfg models.CFRPConfig
 	if err := c.ShouldBindJSON(&cfg); err != nil {
 		// 使用默认配置
-		defaultCfg := simulation.NewDefaultCFRPConfig()
+		defaultCfg := retrofit_simulator.NewDefaultCFRPConfig()
 		cfg = *defaultCfg
 	}
 
@@ -262,7 +266,7 @@ func (h *ExtensionHandler) SimulateCFRPReinforcement(c *gin.Context) {
 	}
 
 	// 模拟加固效果
-	result := simulation.SimulateCFRPReinforcement(originalSim, &cfg, site)
+	result := retrofit_simulator.SimulateCFRPReinforcement(originalSim, &cfg, site)
 	c.JSON(http.StatusOK, result)
 }
 
@@ -317,9 +321,9 @@ func (h *ExtensionHandler) GenerateVirtualWalkPath(c *gin.Context) {
 		site.PlankType = plankType
 	}
 
-	path := simulation.GenerateVirtualWalkPath(site)
-	effects := simulation.GetFirstPersonEffects(getSitePlankType(site))
-	adventureLevel := simulation.GetAdventureLevel(site)
+	path := vr_plank_road.GenerateVirtualWalkPath(site)
+	effects := vr_plank_road.GetFirstPersonEffects(getSitePlankType(site))
+	adventureLevel := vr_plank_road.GetAdventureLevel(site)
 
 	c.JSON(http.StatusOK, gin.H{
 		"path":            path,
@@ -345,16 +349,16 @@ func (h *ExtensionHandler) GetAdventureInfo(c *gin.Context) {
 		return
 	}
 
-	adventureLevel := simulation.GetAdventureLevel(site)
+	adventureLevel := vr_plank_road.GetAdventureLevel(site)
 	plankType := getSitePlankType(site)
-	plankCfg := simulation.BuildPlankTypeConfig(site, plankType)
-	effects := simulation.GetFirstPersonEffects(plankType)
+	plankCfg := form_comparator.BuildPlankTypeConfig(site, plankType)
+	effects := vr_plank_road.GetFirstPersonEffects(plankType)
 
 	c.JSON(http.StatusOK, gin.H{
 		"site_id":          id,
 		"site_name":        site.SiteName,
 		"plank_type":       plankType,
-		"plank_type_desc":  simulation.GetPlankTypeConfig(plankType).Description,
+		"plank_type_desc":  form_comparator.GetPlankTypeConfig(plankType).Description,
 		"adventure_level":  adventureLevel,
 		"max_level":        10,
 		"height_m":         site.Elevation,
@@ -385,8 +389,8 @@ func (h *ExtensionHandler) GetPlankTypePresets(c *gin.Context) {
 		models.PlankTypeNoPillar,
 		models.PlankTypeCliffHugging,
 	} {
-		cfg := simulation.GetPlankTypeConfig(pt)
-		pros, cons := simulation.GetPlankTypeProsCons(pt)
+		cfg := form_comparator.GetPlankTypeConfig(pt)
+		pros, cons := form_comparator.GetPlankTypeProsCons(pt)
 		presets = append(presets, gin.H{
 			"type":              pt,
 			"description":       cfg.Description,

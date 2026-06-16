@@ -1,9 +1,14 @@
 package simulation
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"log"
 	"math"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"gonum.org/v1/gonum/mat"
@@ -104,6 +109,254 @@ type ConvergenceInfo struct {
 	SeparatedCount   int
 }
 
+type JobStatus string
+
+const (
+	JobStatusPending   JobStatus = "pending"
+	JobStatusRunning JobStatus = "running"
+	JobStatusCompleted JobStatus = "completed"
+	JobStatusFailed  JobStatus = "failed"
+	JobStatusCanceled JobStatus = "canceled"
+)
+
+type SimulationResult struct {
+	Result *models.StructuralSimulation
+	Err    error
+}
+
+type FEMJob struct {
+	JobID       string
+	Status      JobStatus
+	Progress    int
+	Result      *models.StructuralSimulation
+	Error       error
+	CreatedAt   time.Time
+	CompletedAt time.Time
+}
+
+type femTask struct {
+	jobID    string
+	site     *models.PlankroadSite
+	readings []models.SensorReading
+	ctx      context.Context
+	cancel   context.CancelFunc
+	jm       *JobManager
+}
+
+type JobManager struct {
+	solver     *Solver
+	jobs       map[string]*FEMJob
+	cancels    map[string]context.CancelFunc
+	jobMutex   sync.RWMutex
+	taskQueue  chan *femTask
+	resultChan chan *FEMJob
+	wg         sync.WaitGroup
+	closed     atomic.Bool
+	workerNum  int
+}
+
+func NewJobManager(workerNum int, cfg *config.FEMConfig) *JobManager {
+	if workerNum <= 0 {
+		workerNum = 1
+	}
+	jm := &JobManager{
+		solver:     NewSolver(cfg),
+		jobs:       make(map[string]*FEMJob),
+		cancels:    make(map[string]context.CancelFunc),
+		taskQueue:  make(chan *femTask, workerNum*2),
+		resultChan: make(chan *FEMJob, workerNum*2),
+		workerNum:  workerNum,
+	}
+
+	jm.wg.Add(workerNum)
+	for i := 0; i < workerNum; i++ {
+		go jm.worker()
+	}
+
+	go jm.resultCollector()
+
+	return jm
+}
+
+func (jm *JobManager) worker() {
+	defer jm.wg.Done()
+
+	for task := range jm.taskQueue {
+		select {
+		case <-task.ctx.Done():
+			jm.jobMutex.Lock()
+			if job, exists := jm.jobs[task.jobID]; exists {
+				job.Status = JobStatusCanceled
+				job.CompletedAt = time.Now()
+				job.Error = task.ctx.Err()
+			}
+			delete(jm.cancels, task.jobID)
+			jm.jobMutex.Unlock()
+			jm.resultChan <- jm.jobs[task.jobID]
+			continue
+		default:
+		}
+
+		jm.jobMutex.Lock()
+		job, exists := jm.jobs[task.jobID]
+		if !exists {
+			jm.jobMutex.Unlock()
+			continue
+		}
+		job.Status = JobStatusRunning
+		jm.jobMutex.Unlock()
+
+		result, err := jm.solver.simulateWithProgress(task.ctx, task.site, task.readings, task.jobID, jm)
+
+		jm.jobMutex.Lock()
+		job, exists = jm.jobs[task.jobID]
+		if exists {
+			job.Progress = 100
+			job.Result = result
+			job.Error = err
+			job.CompletedAt = time.Now()
+			if err != nil {
+				job.Status = JobStatusFailed
+			} else {
+				job.Status = JobStatusCompleted
+			}
+		}
+		jm.jobMutex.Unlock()
+
+		jm.jobMutex.Lock()
+		delete(jm.cancels, task.jobID)
+		jm.jobMutex.Unlock()
+
+		jm.resultChan <- job
+	}
+}
+
+func (jm *JobManager) resultCollector() {
+	jm.wg.Wait()
+	close(jm.resultChan)
+}
+
+func (jm *JobManager) Submit(site *models.PlankroadSite, readings []models.SensorReading) string {
+	jobID := generateJobID()
+	ctx, cancel := context.WithCancel(context.Background())
+
+	job := &FEMJob{
+		JobID:     jobID,
+		Status:    JobStatusPending,
+		Progress:  0,
+		CreatedAt: time.Now(),
+	}
+
+	jm.jobMutex.Lock()
+	jm.jobs[jobID] = job
+	jm.cancels[jobID] = cancel
+	jm.jobMutex.Unlock()
+
+	task := &femTask{
+		jobID:    jobID,
+		site:     site,
+		readings: readings,
+		ctx:      ctx,
+		cancel:   cancel,
+		jm:       jm,
+	}
+
+	select {
+	case jm.taskQueue <- task:
+	default:
+		go func() {
+			jm.taskQueue <- task
+		}()
+	}
+
+	return jobID
+}
+
+func (jm *JobManager) GetStatus(jobID string) (FEMJob, bool) {
+	jm.jobMutex.RLock()
+	defer jm.jobMutex.RUnlock()
+	job, exists := jm.jobs[jobID]
+	if !exists {
+		return FEMJob{}, false
+	}
+	return *job, true
+}
+
+func (jm *JobManager) GetResult(jobID string) (*models.StructuralSimulation, error) {
+	jm.jobMutex.RLock()
+	job, exists := jm.jobs[jobID]
+	jm.jobMutex.RUnlock()
+	if !exists {
+		return nil, nil
+	}
+
+	if job.Status == JobStatusPending || job.Status == JobStatusRunning {
+		for {
+			jm.jobMutex.RLock()
+			currentJob := jm.jobs[jobID]
+			jm.jobMutex.RUnlock()
+			if currentJob.Status != JobStatusPending && currentJob.Status != JobStatusRunning {
+				job = currentJob
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+
+	return job.Result, job.Error
+}
+
+func (jm *JobManager) Cancel(jobID string) bool {
+	jm.jobMutex.Lock()
+	job, exists := jm.jobs[jobID]
+	if !exists {
+		jm.jobMutex.Unlock()
+		return false
+	}
+	if job.Status != JobStatusPending && job.Status != JobStatusRunning {
+		jm.jobMutex.Unlock()
+		return false
+	}
+
+	cancel, cancelExists := jm.cancels[jobID]
+	job.Status = JobStatusCanceled
+	job.CompletedAt = time.Now()
+	job.Error = context.Canceled
+	jm.jobMutex.Unlock()
+
+	if cancelExists {
+		cancel()
+	}
+
+	return true
+}
+
+func (jm *JobManager) Close() {
+	if jm.closed.CompareAndSwap(false, true) {
+		close(jm.taskQueue)
+		jm.wg.Wait()
+	}
+}
+
+func (jm *JobManager) updateProgress(jobID string, progress int) {
+	jm.jobMutex.Lock()
+	defer jm.jobMutex.Unlock()
+	if job, exists := jm.jobs[jobID]; exists {
+		if job.Status == JobStatusRunning {
+			job.Progress = progress
+		}
+	}
+}
+
+func generateJobID() string {
+	b := make([]byte, 16)
+	_, err := rand.Read(b)
+	if err != nil {
+		return hex.EncodeToString([]byte(time.Now().String()))
+	}
+	return hex.EncodeToString(b)
+}
+
 type Solver struct {
 	cfg *config.FEMConfig
 }
@@ -122,6 +375,93 @@ func (s *Solver) Simulate(site *models.PlankroadSite, readings []models.SensorRe
 	s.applyLoads(model, site, readings, woodProp, rockProp)
 	s.solveWithContact(model)
 	s.computeStresses(model)
+
+	log.Printf("[FEM] 收敛: iter=%d 残差=%.3e 位移=%.3e 接触对=%d(粘%d/滑%d/离%d)",
+		model.ConvergenceInfo.Iterations,
+		model.ConvergenceInfo.ResidualNorm,
+		model.ConvergenceInfo.DisplacementNorm,
+		model.ConvergenceInfo.ContactCount,
+		model.ConvergenceInfo.ContactCount-model.ConvergenceInfo.SlidingCount-model.ConvergenceInfo.SeparatedCount,
+		model.ConvergenceInfo.SlidingCount,
+		model.ConvergenceInfo.SeparatedCount)
+
+	return s.buildResult(site, model, readings, woodProp, rockProp), nil
+}
+
+func (s *Solver) AsyncSimulate(site *models.PlankroadSite, readings []models.SensorReading) <-chan SimulationResult {
+	resultChan := make(chan SimulationResult, 1)
+
+	go func() {
+		defer close(resultChan)
+		result, err := s.Simulate(site, readings)
+		resultChan <- SimulationResult{
+			Result: result,
+			Err:    err,
+		}
+	}()
+
+	return resultChan
+}
+
+func (s *Solver) simulateWithProgress(ctx context.Context, site *models.PlankroadSite, readings []models.SensorReading, jobID string, jm *JobManager) (*models.StructuralSimulation, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	woodProp := getWoodProp(site.WoodType)
+	rockProp := getRockProp(site.RockType)
+
+	jm.updateProgress(jobID, 10)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	model := s.buildModel(site, woodProp, rockProp)
+	jm.updateProgress(jobID, 25)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	s.detectContactPairs(model, woodProp, rockProp)
+	jm.updateProgress(jobID, 35)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	s.applyBoundaryConditions(model)
+	jm.updateProgress(jobID, 45)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	s.applyLoads(model, site, readings, woodProp, rockProp)
+	jm.updateProgress(jobID, 55)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	s.solveWithContact(model)
+	jm.updateProgress(jobID, 80)
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	default:
+	}
+
+	s.computeStresses(model)
+	jm.updateProgress(jobID, 95)
 
 	log.Printf("[FEM] 收敛: iter=%d 残差=%.3e 位移=%.3e 接触对=%d(粘%d/滑%d/离%d)",
 		model.ConvergenceInfo.Iterations,
