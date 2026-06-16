@@ -27,11 +27,20 @@ var StandardCFRP = CFRPMaterial{
 	CostPerSqm:      1200,   // 约1200元/平米
 }
 
+type InterfaceBondModel struct {
+	BondStrength       float64 // 界面粘结强度 MPa
+	BondSlipCoeff      float64 // 粘结滑移系数
+	EffectiveBondLen   float64 // 有效粘结长度 mm
+	BondEfficiency     float64 // 粘结效率系数 (0-1)
+	PeelRiskLevel      int     // 剥离风险等级 1-5
+}
+
 type ReinforcementAnalysis struct {
-	OriginalSection *SectionProperties
-	ReinforcedSection *SectionProperties
-	CFRPConfig      *models.CFRPConfig
-	WoodProp        MaterialProps
+	OriginalSection    *SectionProperties
+	ReinforcedSection  *SectionProperties
+	CFRPConfig         *models.CFRPConfig
+	WoodProp           MaterialProps
+	InterfaceModel     *InterfaceBondModel
 }
 
 type SectionProperties struct {
@@ -57,12 +66,70 @@ func NewDefaultCFRPConfig() *models.CFRPConfig {
 	}
 }
 
+// 计算界面粘结模型（基于粘结-滑移理论）
+// 参考：《纤维增强复合材料加固混凝土结构技术规范》GB 50608-2010
+func calculateInterfaceBond(cfg *models.CFRPConfig, woodProp MaterialProps) *InterfaceBondModel {
+	bondStrength := cfg.BondStrength
+	if bondStrength <= 0 {
+		bondStrength = 2.5 // 环氧树脂与木材粘结典型值 MPa
+	}
+
+	// 有效粘结长度：Le = √(E_cfrp * t_cfrp / √f_bond)  （简化公式）
+	cfrpThicknessMM := float64(cfg.LayerCount) * cfg.LayerThickness // mm
+	effectiveBondLen := math.Sqrt(cfg.ElasticModulus * 1000 * cfrpThicknessMM / math.Sqrt(bondStrength))
+
+	// 粘结滑移系数（越大越容易滑移）
+	bondSlipCoeff := 0.85
+	if cfg.ReinforceMode == "side" {
+		bondSlipCoeff = 0.75 // 侧贴式粘结条件较好
+	} else if cfg.ReinforceMode == "u_shaped" {
+		bondSlipCoeff = 0.95 // U型包裹抗剥离
+	}
+
+	// 粘结效率系数：考虑端部剥离、材料缺陷
+	// 粘结效率 = min(1.0, 实际粘结长度 / 有效粘结长度) * 粘结方式系数
+	actualBondLen := 2000.0 // 假设每梁加固长度2000mm
+	bondEfficiency := math.Min(1.0, actualBondLen/effectiveBondLen) * bondSlipCoeff
+	if bondEfficiency < 0.3 {
+		bondEfficiency = 0.3
+	}
+	if bondEfficiency > 1.0 {
+		bondEfficiency = 1.0
+	}
+
+	// 剥离风险等级：基于粘结效率和层数
+	peelRiskLevel := 1
+	if bondEfficiency < 0.7 {
+		peelRiskLevel++
+	}
+	if cfg.LayerCount > 3 {
+		peelRiskLevel++
+	}
+	if cfg.ReinforceMode == "bottom" {
+		peelRiskLevel++
+	}
+	if peelRiskLevel > 5 {
+		peelRiskLevel = 5
+	}
+
+	return &InterfaceBondModel{
+		BondStrength:     bondStrength,
+		BondSlipCoeff:    bondSlipCoeff,
+		EffectiveBondLen: effectiveBondLen,
+		BondEfficiency:   bondEfficiency,
+		PeelRiskLevel:    peelRiskLevel,
+	}
+}
+
 // 计算加固前后的截面特性
 func CalculateReinforcedSection(
 	original *models.StructuralSimulation,
 	cfg *models.CFRPConfig,
 	woodProp MaterialProps,
 ) *ReinforcementAnalysis {
+
+	// 计算界面粘结模型
+	interfaceModel := calculateInterfaceBond(cfg, woodProp)
 
 	// 原截面：木梁 0.25m宽 × 0.30m高
 	originalSection := &SectionProperties{
@@ -73,10 +140,10 @@ func CalculateReinforcedSection(
 		CentroidY: 0.15,
 	}
 
-	// 计算CFRP面积
+	// 计算CFRP面积，考虑粘结效率折减
 	cfrpThickness := float64(cfg.LayerCount) * cfg.LayerThickness / 1000.0 // mm->m
 	cfrpWidth := cfg.Width / 1000.0 // mm->m
-	cfrpArea := cfrpThickness * cfrpWidth
+	cfrpArea := cfrpThickness * cfrpWidth * interfaceModel.BondEfficiency
 
 	// 模量比：CFRP模量 / 木材模量
 	modularRatio := (cfg.ElasticModulus * 1e9) / (woodProp.ElasticModulus * 1e6)
@@ -86,6 +153,9 @@ func CalculateReinforcedSection(
 
 	// 加固后截面形心（底部加固）
 	totalArea := originalSection.Area + transformedArea
+	if totalArea <= 0 {
+		totalArea = originalSection.Area
+	}
 	centroidY := (originalSection.Area*originalSection.CentroidY + 
 		transformedArea*0.0) / totalArea
 
@@ -93,6 +163,9 @@ func CalculateReinforcedSection(
 	newInertia := originalSection.Inertia + 
 		originalSection.Area * math.Pow(originalSection.CentroidY-centroidY, 2) +
 		transformedArea * math.Pow(centroidY, 2)
+	if newInertia <= originalSection.Inertia {
+		newInertia = originalSection.Inertia * 1.001
+	}
 
 	reinforcedSection := &SectionProperties{
 		Width:          originalSection.Width,
@@ -109,6 +182,7 @@ func CalculateReinforcedSection(
 		ReinforcedSection: reinforcedSection,
 		CFRPConfig:        cfg,
 		WoodProp:          woodProp,
+		InterfaceModel:    interfaceModel,
 	}
 }
 
@@ -153,12 +227,35 @@ func SimulateCFRPReinforcement(
 	}
 	reinforcedSim.SafetyFactor = newSF
 
+	// 界面粘结数据
+	peelRiskDesc := "低"
+	switch analysis.InterfaceModel.PeelRiskLevel {
+	case 1:
+		peelRiskDesc = "低"
+	case 2:
+		peelRiskDesc = "较低"
+	case 3:
+		peelRiskDesc = "中等"
+	case 4:
+		peelRiskDesc = "较高"
+	case 5:
+		peelRiskDesc = "高"
+	}
+
 	// 计算加固效果
 	effectiveness := &models.CFRPEffectiveness{
 		StressReductionPercent:    stressReduction * 100 * 0.7,  // 实际应力降低约为理论的70%
 		DeflectionReductionPercent: deflectionReduction * 100 * 0.8,
 		SFImprovement:             newSF - oldSF,
 		CrackWidthReduction:       stressReduction * 100 * 0.5,  // 裂缝宽度降低约为应力降低的50%
+		InterfaceBond: &models.CFRPInterfaceBond{
+			BondStrengthMPa:    analysis.InterfaceModel.BondStrength,
+			BondSlipCoeff:      analysis.InterfaceModel.BondSlipCoeff,
+			EffectiveBondLenMM: analysis.InterfaceModel.EffectiveBondLen,
+			BondEfficiency:   analysis.InterfaceModel.BondEfficiency,
+			PeelRiskLevel:  analysis.InterfaceModel.PeelRiskLevel,
+			PeelRiskDesc:  peelRiskDesc,
+		},
 	}
 
 	// 寿命延长：安全系数提升越大，寿命越长

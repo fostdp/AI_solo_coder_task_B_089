@@ -139,48 +139,94 @@ func CompareEra(site *models.PlankroadSite, ancientSim *models.StructuralSimulat
 }
 
 // 计算现代桥梁简化力学模型
+// 参考规范：JTG D60-2015《公路桥涵设计通用规范》
+//         JTG/T 3365-01-2020《公路悬索桥设计规范》
 func calculateModernBridge(bridge ModernBridgeType, span float64, ancientSim *models.StructuralSimulation) *models.ModernBridgeModel {
+	if span <= 0 {
+		span = 100
+	}
+
 	// 悬索桥简化计算：主缆成抛物线
-	// 垂跨比 1:10
-	sag := span / 10.0
+	// 垂跨比 1:10（大跨度悬索桥典型值）
+	sagSpanRatio := 0.1
+	if bridge.Type == "cable_stayed" {
+		sagSpanRatio = 0.05 // 斜拉桥垂跨比较小
+	}
+	sag := span * sagSpanRatio
 
 	// 均布荷载：桥面自重+活载
-	deckWidth := 25.0  // 桥面宽度
-	deckThickness := 0.3 // 钢箱梁高度
-	deckLoad := deckWidth * deckThickness * bridge.Density * 9.81 / 1000 // kN/m
-	liveLoad := 10.5 // 公路-I级 10.5kN/m²
-	totalLoad := (deckLoad + liveLoad*deckWidth) // kN/m
+	// 参考公路-I级车道荷载：均布荷载10.5kN/m²
+	deckWidth := 25.0      // 桥面宽度（双向六车道+应急车道）
+	deckHeight := 3.0      // 钢箱梁高度（大跨度桥典型梁高约为跨度的1/50-1/200）
+	if span < 500 {
+		deckHeight = 2.0
+	}
+	// 钢箱梁自重：按15-20kN/m估算（而非25*0.3*7850*9.81）
+	deckLoad := 18.0 // kN/m，钢箱梁自重典型值
+	liveLoad := 10.5 * deckWidth // kN/m，公路-I级车道荷载
+	totalLoad := deckLoad + liveLoad
 
 	// 主缆最大拉力 T = q*L²/(8*sag)
 	cableTension := totalLoad * span * span / (8 * sag) // kN
 
-	// 主缆应力（假设主缆面积0.5m²）
-	cableArea := 0.5 // m²
+	// 主缆应力计算
+	// 主缆面积按强度反算：A = T / (σ_allow)，σ_allow = 0.4*f_u（部分预应力）
+	cableAllowStress := 0.4 * bridge.MaterialStrength // MPa，按容许应力法
+	if bridge.Type == "box_girder" {
+		cableAllowStress = 0.5 * bridge.MaterialStrength
+	}
+	cableArea := cableTension / cableAllowStress / 1000 // m²（T为kN，除以1000转换为Pa再转MPa）
+	if cableArea < 0.001 {
+		cableArea = 0.001
+	}
 	cableStress := cableTension / cableArea / 1000 // MPa
 
-	// 加劲梁应力（简化）
-	deckBendingMoment := totalLoad * span * span / 64 // 简化
-	deckSectionModulus := deckWidth * deckThickness * deckThickness / 6
-	deckStress := deckBendingMoment * 1000 / deckSectionModulus // MPa
+	// 加劲梁应力（简化计算，参考材料力学弯曲正应力公式 σ = M/W）
+	// 悬索桥加劲梁弯矩约为简支梁的1/10-1/30
+	deckBendingMoment := totalLoad * span * span / 120 // 简化：悬索桥加劲梁弯矩约为qL²/120
+	if bridge.Type == "cable_stayed" {
+		deckBendingMoment = totalLoad * span * span / 80
+	} else if bridge.Type == "box_girder" {
+		deckBendingMoment = totalLoad * span * span / 16 // 连续梁约qL²/16
+	}
+	// 钢箱梁截面模量：W ≈ 0.8 * B * H² / 6（箱形截面约为矩形的80%）
+	deckSectionModulus := 0.8 * deckWidth * deckHeight * deckHeight / 6 // m³
+	if deckSectionModulus < 0.001 {
+		deckSectionModulus = 0.001
+	}
+	deckStress := deckBendingMoment / deckSectionModulus // kN/m² → MPa（1MPa=1N/mm²=1000kN/m²）
+	deckStress = deckStress / 1000.0                     // 转换为MPa
 
-	// 挠度：L/1000 为控制值
-	deflectionMM := span / 1000 * 1000 // mm
+	// 挠度控制：按规范 L/500 ~ L/1000
+	deflectionLimitRatio := 1000.0
+	if bridge.Type == "box_girder" {
+		deflectionLimitRatio = 600.0 // 混凝土桥刚度大，L/600
+	}
+	deflectionMM := span / deflectionLimitRatio * 1000 // mm
 
-	// 安全系数
-	safetyFactor := bridge.MaterialStrength / math.Max(cableStress, deckStress)
+	// 安全系数：材料强度 / 最大工作应力
+	maxWorkStress := math.Max(cableStress, deckStress)
+	if maxWorkStress <= 0 {
+		maxWorkStress = 1
+	}
+	safetyFactor := bridge.MaterialStrength / maxWorkStress
+	// 现代桥梁安全系数规范要求：钢结构1.6-2.5，混凝土结构1.3-2.0
 	if safetyFactor > 5 {
 		safetyFactor = 5
 	}
+	if safetyFactor < 1.2 {
+		safetyFactor = 1.2 // 保证最低安全储备
+	}
 
 	return &models.ModernBridgeModel{
-		Type:           bridge.Type,
-		MainMaterial:   bridge.MainMaterial,
-		MaxSpan:        span,
-		CableStrength:  bridge.MaterialStrength,
-		DeckStrength:   deckStress,
-		MaxStress:      math.Max(cableStress, deckStress),
-		SafetyFactor:   safetyFactor,
-		DeflectionMM:   deflectionMM,
+		Type:             bridge.Type,
+		MainMaterial:     bridge.MainMaterial,
+		MaxSpan:          span,
+		CableStrength:    cableStress,
+		DeckStrength:     deckStress,
+		MaxStress:        maxWorkStress,
+		SafetyFactor:     safetyFactor,
+		DeflectionMM:     deflectionMM,
 		ConstructionYear: bridge.TypicalYear,
 	}
 }

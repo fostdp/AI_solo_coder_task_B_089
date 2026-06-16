@@ -11,23 +11,31 @@ import (
 // ============================================
 
 type WalkPathConfig struct {
-	MoveSpeed       float64 // 移动速度 m/s
-	LookSpeed       float64 // 视角旋转速度
-	NarrowPathSpeed float64 // 窄道慢速
-	NormalSpeed     float64 // 正常速度
-	StartDelay      float64 // 开始延迟
-	FOV             float64 // 视野角度
-	NarrowThreshold float64 // 栈道宽度小于此值为窄道
+	MoveSpeed          float64 // 移动速度 m/s
+	LookSpeed          float64 // 视角旋转速度
+	NarrowPathSpeed    float64 // 窄道慢速
+	NormalSpeed        float64 // 正常速度
+	StartDelay         float64 // 开始延迟
+	FOV                float64 // 视野角度
+	NarrowThreshold    float64 // 栈道宽度小于此值为窄道
+	AntiMotionSickness bool    // 防眩晕模式：开启后平滑视角、速度和高度变化
+	CameraSmoothing    float64 // 相机平滑系数 0-1，越大越平滑
+	MaxHeightChange    float64 // 每米最大高度变化 m，防止突然升降
+	MaxLookAngleChange float64 // 每帧最大视角变化（度）
 }
 
 var DefaultWalkConfig = WalkPathConfig{
-	MoveSpeed:       1.5,
-	LookSpeed:       0.5,
-	NarrowPathSpeed: 0.8,
-	NormalSpeed:     1.5,
-	StartDelay:      2.0,
-	FOV:             75,
-	NarrowThreshold: 1.2,
+	MoveSpeed:          1.5,
+	LookSpeed:          0.5,
+	NarrowPathSpeed:    0.8,
+	NormalSpeed:        1.5,
+	StartDelay:         2.0,
+	FOV:                75,
+	NarrowThreshold:    1.2,
+	AntiMotionSickness: true,
+	CameraSmoothing:    0.85,
+	MaxHeightChange:    0.15,
+	MaxLookAngleChange: 15.0,
 }
 
 // 各遗址的历史故事点
@@ -99,9 +107,12 @@ func GenerateVirtualWalkPath(site *models.PlankroadSite, customConfig ...WalkPat
 		totalLength += math.Sqrt(dx*dx + dy*dy + dz*dz)
 	}
 
-	// 估算时间（考虑窄道减速）
+	// 估算时间：基于路径点间实际距离和速度
 	totalTime := cfg.StartDelay
-	for _, wp := range waypoints {
+	for i := 1; i < len(waypoints); i++ {
+		wp := waypoints[i]
+		prevWP := waypoints[i-1]
+
 		speed := cfg.NormalSpeed
 		if wp.IsNarrow {
 			speed = cfg.NarrowPathSpeed
@@ -109,7 +120,17 @@ func GenerateVirtualWalkPath(site *models.PlankroadSite, customConfig ...WalkPat
 		if wp.MoveSpeed > 0 {
 			speed = wp.MoveSpeed
 		}
-		totalTime += 2.0 / speed // 每个路径点间距约2米
+		if speed < 0.1 {
+			speed = 0.1
+		}
+
+		// 相邻路径点间实际距离
+		dx := wp.X - prevWP.X
+		dy := wp.Y - prevWP.Y
+		dz := wp.Z - prevWP.Z
+		dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
+
+		totalTime += dist / speed
 	}
 
 	// 获取故事点
@@ -131,13 +152,28 @@ func GenerateVirtualWalkPath(site *models.PlankroadSite, customConfig ...WalkPat
 	}
 }
 
-// 生成路径点
+// 平滑插值
+func lerp(a, b, t float64) float64 {
+	return a + (b-a)*t
+}
+
+// 限制相邻点视角变化率
+func clampAngleChange(prevLook, currLook, maxChange float64) float64 {
+	diff := currLook - prevLook
+	if math.Abs(diff) > maxChange {
+		return prevLook + math.Copysign(maxChange, diff)
+	}
+	return currLook
+}
+
+// 生成路径点（含防眩晕平滑）
 func generateWaypoints(site *models.PlankroadSite, plankCfg PlankTypeConfig, cfg WalkPathConfig) []models.Waypoint {
 	var waypoints []models.Waypoint
 
 	beamCount := min(site.BeamCount, 50)
 	beamLength := plankCfg.BeamLength
-	totalLength := float64(beamCount) * 0.5 // 每梁间距约0.5m
+	stepLength := 0.5 // 每步约0.5m，防止画面跳跃
+	totalLength := float64(beamCount) * stepLength
 
 	// 起始点（稍远，引入场景）
 	startX := -10.0
@@ -147,114 +183,167 @@ func generateWaypoints(site *models.PlankroadSite, plankCfg PlankTypeConfig, cfg
 	waypoints = append(waypoints, models.Waypoint{
 		X: startX, Y: startY, Z: startZ,
 		LookAtX: 0, LookAtY: startY, LookAtZ: 0,
-		FOV:     cfg.FOV,
+		FOV:       cfg.FOV,
 		MoveSpeed: cfg.NormalSpeed * 0.5, // 开始慢速
+		HeightAboveGround: plankCfg.PillarHeight + 5.0,
 	})
 
-	// 沿栈道生成路径点
-	numPoints := beamCount * 2
+	// 沿栈道生成路径点（更密集，每0.25m一个点）
+	numSteps := int(totalLength / 0.25)
+	if numSteps < beamCount*2 {
+		numSteps = beamCount * 2
+	}
 	_ = plankCfg.CliffAngle * math.Pi / 180.0
 
-	for i := 0; i < numPoints; i++ {
-		progress := float64(i) / float64(numPoints-1)
+	// 前一帧状态用于平滑
+	prevY := startY
+	prevLookAtX := 0.0
+	prevLookAtY := startY
+	prevLookAtZ := 0.0
+	prevSpeed := cfg.NormalSpeed * 0.5
+
+	for i := 0; i < numSteps; i++ {
+		progress := float64(i) / float64(numSteps-1)
 
 		// 沿栈道X方向前进
 		x := -8.0 + progress * totalLength
 
-		// 高度变化（模拟地形起伏）
-		elevationOffset := math.Sin(progress*math.Pi*2) * 0.3
-
 		// Z方向位置：根据栈道类型调整
-		// 标准式：栈道前端
-		// 无柱式：更靠前（悬挑部分）
-		// 依崖式：贴近岩壁
-		var z float64
+		var baseZ float64
 		switch plankCfg.Type {
 		case models.PlankTypeNoPillar:
-			// 悬挑式：走在悬挑的远端，增加惊险感
-			z = -beamLength * 0.8
+			baseZ = -beamLength * 0.8
 		case models.PlankTypeCliffHugging:
-			// 依崖式：贴近岩壁，狭窄
-			z = -0.3
+			baseZ = -0.3
 		default:
-			// 标准式：中间位置
-			z = -beamLength * 0.5
+			baseZ = -beamLength * 0.5
 		}
 
-		// 横向偏移模拟行走在栈道边缘（增加惊险感）
-		edgeOffset := math.Sin(progress*math.Pi*3) * 0.1
+		// 横向偏移（防眩晕模式下减小幅度）
+		edgeAmp := 0.1
+		if cfg.AntiMotionSickness {
+			edgeAmp = 0.03
+		}
+		edgeOffset := math.Sin(progress*math.Pi*3) * edgeAmp
 
-		// 人眼高度
+		// 高度变化（防眩晕模式下减小幅度）
+		elevAmp := 0.3
+		if cfg.AntiMotionSickness {
+			elevAmp = cfg.MaxHeightChange
+		}
+		elevationOffset := math.Sin(progress*math.Pi*2) * elevAmp
 		y := plankCfg.PillarHeight + 1.6 + elevationOffset
 
-		// 朝向：向前看，略向下看（增加高度感）
+		// 高度变化平滑：限制相邻点高度差
+		if cfg.AntiMotionSickness {
+			maxDeltaY := cfg.MaxHeightChange * 0.25
+			if math.Abs(y-prevY) > maxDeltaY {
+				y = prevY + math.Copysign(maxDeltaY, y-prevY)
+			}
+		}
+
+		// 朝向：向前看为主（防眩晕模式下减少向下和侧面看）
 		lookAheadX := x + 5.0
-		lookAheadY := y - 0.3 // 微向下看，感受高度
-		lookAheadZ := z
+		lookAheadY := y - 0.1
+		if cfg.AntiMotionSickness {
+			lookAheadY = y - 0.15 // 防眩晕模式下略微向下看但不要太大
+		} else {
+			lookAheadY = y - 0.3
+		}
+		lookAheadZ := baseZ
+
+		// 特殊观景逻辑（防眩晕模式下减少频繁视角切换）
+		isSpecialView := false
+		if !cfg.AntiMotionSickness {
+			if (i+3)%40 == 0 {
+				lookAheadY = y - 1.0
+				isSpecialView = true
+			}
+			if (i+5)%60 == 0 {
+				lookAheadX = x + 15
+				lookAheadY = y + 3
+				lookAheadZ = -beamLength - 5
+				isSpecialView = true
+			}
+		}
+
+		// 视角平滑（防眩晕模式）
+		if cfg.AntiMotionSickness {
+			maxLookChange := cfg.MaxLookAngleChange * 0.25
+			lookAheadX = clampAngleChange(prevLookAtX, lookAheadX, maxLookChange*5.0)
+			lookAheadY = clampAngleChange(prevLookAtY, lookAheadY, maxLookChange)
+			lookAheadZ = clampAngleChange(prevLookAtZ, lookAheadZ, maxLookChange*2.0)
+		}
 
 		// 判断是否为窄道
 		isNarrow := false
-		_ = 1.5
 		if plankCfg.Type == models.PlankTypeCliffHugging {
-			_ = 0.8
 			isNarrow = true
-		} else if plankCfg.Type == models.PlankTypeNoPillar {
-			_ = 1.2
-			isNarrow = i%5 == 0 // 部分段为窄道
+		} else if plankCfg.Type == models.PlankTypeNoPillar && !cfg.AntiMotionSickness {
+			isNarrow = i%20 == 0
+		}
+
+		// 速度平滑过渡
+		targetSpeed := cfg.NormalSpeed
+		if isNarrow {
+			targetSpeed = cfg.NarrowPathSpeed
+		}
+		if isSpecialView {
+			targetSpeed = cfg.NormalSpeed * 0.6
+		}
+		currentSpeed := targetSpeed
+		if cfg.AntiMotionSickness {
+			// 速度指数平滑
+			currentSpeed = lerp(prevSpeed, targetSpeed, 0.3)
 		}
 
 		// 计算距地面高度
-		heightAboveGround := plankCfg.PillarHeight + 5.0 + math.Sin(progress*math.Pi)*3.0
+		heightAboveGround := plankCfg.PillarHeight + 5.0 + math.Sin(progress*math.Pi)*1.5
 		if plankCfg.PillarHeight > 0 {
 			heightAboveGround = plankCfg.PillarHeight + 2.0
 		}
 
+		// FOV：防眩晕模式下不动态调整
+		fov := cfg.FOV
+		if isNarrow && !cfg.AntiMotionSickness {
+			fov = cfg.FOV + 3
+		}
+
 		wp := models.Waypoint{
-			X:          x,
-			Y:          y,
-			Z:          z + edgeOffset,
-			LookAtX:    lookAheadX,
-			LookAtY:    lookAheadY,
-			LookAtZ:    lookAheadZ,
-			FOV:        cfg.FOV,
-			MoveSpeed:  cfg.NormalSpeed,
-			IsNarrow:   isNarrow,
+			X:                 x,
+			Y:                 y,
+			Z:                 baseZ + edgeOffset,
+			LookAtX:           lookAheadX,
+			LookAtY:           lookAheadY,
+			LookAtZ:           lookAheadZ,
+			FOV:               fov,
+			MoveSpeed:         currentSpeed,
+			IsNarrow:          isNarrow,
 			HeightAboveGround: heightAboveGround,
 		}
 
-		// 窄道减速
-		if isNarrow {
-			wp.MoveSpeed = cfg.NarrowPathSpeed
-			wp.FOV = cfg.FOV + 5 // 窄道增加视野
-		}
-
-		// 特殊点：在悬崖边增加惊险感
-		if (i+3)%10 == 0 {
-			wp.LookAtY = y - 2.0 // 向下看深渊
-			wp.MoveSpeed = cfg.NarrowPathSpeed * 0.7
-		}
-
-		// 特殊点：看远处风景
-		if (i+5)%15 == 0 {
-			wp.LookAtX = x + 20
-			wp.LookAtY = y + 10
-			wp.LookAtZ = -beamLength - 10
-			wp.MoveSpeed = cfg.NormalSpeed * 0.5
-		}
-
 		waypoints = append(waypoints, wp)
+
+		// 记录前一帧状态
+		prevY = y
+		prevLookAtX = lookAheadX
+		prevLookAtY = lookAheadY
+		prevLookAtZ = lookAheadZ
+		prevSpeed = currentSpeed
 	}
 
 	// 结束点
+	lastWP := waypoints[len(waypoints)-1]
 	waypoints = append(waypoints, models.Waypoint{
-		X: waypoints[len(waypoints)-1].X + 5,
-		Y: waypoints[len(waypoints)-1].Y,
-		Z: waypoints[len(waypoints)-1].Z,
-		LookAtX: waypoints[len(waypoints)-1].X + 20,
-		LookAtY: waypoints[len(waypoints)-1].Y,
-		LookAtZ: waypoints[len(waypoints)-1].Z,
-		FOV:     cfg.FOV,
-		MoveSpeed: cfg.NormalSpeed,
+		X:                 lastWP.X + 2,
+		Y:                 lastWP.Y,
+		Z:                 lastWP.Z,
+		LookAtX:           lastWP.X + 15,
+		LookAtY:           lastWP.Y,
+		LookAtZ:           lastWP.Z,
+		FOV:               cfg.FOV,
+		MoveSpeed:         cfg.NormalSpeed,
+		HeightAboveGround: lastWP.HeightAboveGround,
 	})
 
 	return waypoints
@@ -264,28 +353,34 @@ func generateWaypoints(site *models.PlankroadSite, plankCfg PlankTypeConfig, cfg
 func GetFirstPersonEffects(plankType string) map[string]interface{} {
 	effects := make(map[string]interface{})
 
+	// 防眩晕基础参数
+	effects["anti_motion_sickness"] = true
+	effects["camera_smoothing"] = 0.85
+	effects["max_look_angle_change_per_sec"] = 30.0 // 度/秒
+	effects["fov_locked"] = true                     // FOV锁定不动态变化
+
 	switch plankType {
 	case models.PlankTypeNoPillar:
-		effects["headBobAmp"] = 0.08   // 头部晃动幅度
-		effects["cameraShake"] = 0.03   // 相机震动（风的影响）
-		effects["breathingRate"] = 1.2  // 呼吸频率加快
-		effects["depthOfField"] = true  // 景深效果
-		effects["vignette"] = 0.2       // 暗角
-		effects["description"] = "无柱栈道，脚下便是深渊，请小心行走..."
+		effects["headBobAmp"] = 0.04   // 防眩晕：减半头部晃动
+		effects["cameraShake"] = 0.005 // 防眩晕：大幅减小震动
+		effects["breathingRate"] = 1.1 // 防眩晕：呼吸频率略增
+		effects["depthOfField"] = false // 防眩晕：关闭景深
+		effects["vignette"] = 0.05     // 防眩晕：减小暗角
+		effects["description"] = "无柱栈道，脚下便是深渊，请小心行走（防眩晕模式已开启）"
 	case models.PlankTypeCliffHugging:
-		effects["headBobAmp"] = 0.05
-		effects["cameraShake"] = 0.01
-		effects["breathingRate"] = 1.3
-		effects["depthOfField"] = true
-		effects["vignette"] = 0.3
-		effects["description"] = "依崖窄道，贴壁而行，一侧是千仞绝壁..."
+		effects["headBobAmp"] = 0.03
+		effects["cameraShake"] = 0.003
+		effects["breathingRate"] = 1.15
+		effects["depthOfField"] = false
+		effects["vignette"] = 0.08
+		effects["description"] = "依崖窄道，贴壁而行，一侧是千仞绝壁（防眩晕模式已开启）"
 	default:
-		effects["headBobAmp"] = 0.04
-		effects["cameraShake"] = 0.005
+		effects["headBobAmp"] = 0.02
+		effects["cameraShake"] = 0.002
 		effects["breathingRate"] = 1.0
 		effects["depthOfField"] = false
-		effects["vignette"] = 0.1
-		effects["description"] = "标准栈道，虽有立柱支撑，但仍需谨慎前行。"
+		effects["vignette"] = 0.03
+		effects["description"] = "标准栈道，虽有立柱支撑，但仍需谨慎前行（防眩晕模式已开启）"
 	}
 
 	return effects

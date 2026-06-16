@@ -124,14 +124,15 @@ func TestCalculatePlankCapacity_CliffHugging(t *testing.T) {
 		t.Errorf("依崖式容许承载力应为正值，实际: %f", allowLoad)
 	}
 
-	// 依崖式应为简支梁乘以cos(角度)
+	// 依崖式：岩壁倾角θ(与水平面夹角)，垂直受力分量为sinθ
+	// θ=90°为垂直崖壁，承载力最大；θ=0°为平地，承载力→0
 	h := 0.30
 	b := 0.25
 	I := b * math.Pow(h, 3) / 12.0
 	W := I / (h / 2.0)
 	expectedMoment := woodProp.AllowStress * 1e6 * W
-	cosAngle := math.Cos(60.0 * math.Pi / 180.0)
-	expectedAllowLoad := 8 * expectedMoment / (1.5 * 1.5) * cosAngle
+	sinAngle := math.Sin(60.0 * math.Pi / 180.0)
+	expectedAllowLoad := 8 * expectedMoment / (1.5 * 1.5) * sinAngle
 
 	if math.Abs(allowLoad-expectedAllowLoad) > 0.001 {
 		t.Errorf("依崖式承载力计算错误，期望: %f，实际: %f", expectedAllowLoad, allowLoad)

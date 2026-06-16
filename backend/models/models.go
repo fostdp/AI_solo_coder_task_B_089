@@ -129,16 +129,26 @@ type CFRPConfig struct {
 	BeamIDs         []int   `json:"beam_ids"`           // 加固的梁号
 }
 
+type CFRPInterfaceBond struct {
+	BondStrengthMPa    float64 `json:"bond_strength_mpa"`
+	BondSlipCoeff      float64 `json:"bond_slip_coeff"`
+	EffectiveBondLenMM float64 `json:"effective_bond_len_mm"`
+	BondEfficiency     float64 `json:"bond_efficiency"`
+	PeelRiskLevel      int     `json:"peel_risk_level"`
+	PeelRiskDesc       string  `json:"peel_risk_desc"`
+}
+
 type CFRPEffectiveness struct {
-	StressReductionPercent    float64 `json:"stress_reduction_percent"`    // 应力降低百分比
-	DeflectionReductionPercent float64 `json:"deflection_reduction_percent"` // 挠度降低百分比
-	SFImprovement             float64 `json:"sf_improvement"`              // 安全系数提升值
-	CrackWidthReduction       float64 `json:"crack_width_reduction_percent"`
-	LifespanExtensionYears    float64 `json:"lifespan_extension_years"`
-	MaterialCost              float64 `json:"material_cost_yuan"`
-	ConstructionCost          float64 `json:"construction_cost_yuan"`
-	CostBenefitRatio          float64 `json:"cost_benefit_ratio"`
-	Recommended               bool    `json:"recommended"`
+	StressReductionPercent    float64          `json:"stress_reduction_percent"`    // 应力降低百分比
+	DeflectionReductionPercent float64          `json:"deflection_reduction_percent"` // 挠度降低百分比
+	SFImprovement             float64          `json:"sf_improvement"`              // 安全系数提升值
+	CrackWidthReduction       float64          `json:"crack_width_reduction_percent"`
+	LifespanExtensionYears    float64          `json:"lifespan_extension_years"`
+	MaterialCost              float64          `json:"material_cost_yuan"`
+	ConstructionCost          float64          `json:"construction_cost_yuan"`
+	CostBenefitRatio          float64          `json:"cost_benefit_ratio"`
+	Recommended               bool             `json:"recommended"`
+	InterfaceBond             *CFRPInterfaceBond `json:"interface_bond,omitempty"`
 }
 
 // ============================================
