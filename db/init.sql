@@ -25,6 +25,10 @@ CREATE TABLE IF NOT EXISTS plankroad_sites (
     beam_count      INTEGER,
     rock_type       VARCHAR(50),
     wood_type       VARCHAR(50),
+    plank_type      VARCHAR(20) DEFAULT 'standard',
+    has_pillar      BOOLEAN DEFAULT TRUE,
+    cliff_angle     NUMERIC(6,2) DEFAULT 0,
+    beam_insert_depth NUMERIC(6,2) DEFAULT 0.5,
     created_at      TIMESTAMPTZ DEFAULT NOW(),
     updated_at      TIMESTAMPTZ DEFAULT NOW()
 );

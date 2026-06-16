@@ -39,6 +39,7 @@ type App struct {
 	weatheringEval  *weathering_evaluator.WeatheringEvaluator
 	alarmMQTT       *alarm_mqtt.AlarmMQTT
 	handler         *handlers.Handler
+	extHandler      *handlers.ExtensionHandler  // 新增：扩展API处理器
 	ginEngine       *gin.Engine
 	wg              sync.WaitGroup
 	shutdownTimeout time.Duration
@@ -134,6 +135,10 @@ func (a *App) init() error {
 	a.handler = handlers.New(cfg, a.messageBus, a.dtuReceiver, a.structuralSim, a.weatheringEval, a.alarmMQTT)
 	a.logger.Println("✓ API Handler initialized")
 
+	// 新增：初始化扩展API处理器
+	a.extHandler = handlers.NewExtensionHandler(a.handler, a.structuralSim, a.weatheringEval)
+	a.logger.Println("✓ Extension API Handler (plank types, era comparison, CFRP, virtual walk) initialized")
+
 	a.setupGin()
 	a.logger.Println("✓ Gin router initialized")
 
@@ -202,6 +207,31 @@ func (a *App) setupGin() {
 
 		api.GET("/dashboard", a.handler.GetDashboard)
 		api.GET("/sites/:id/summary", a.handler.GetDailySummary)
+
+		// ============================================
+		// 新增：扩展API - 栈道形式对比
+		// ============================================
+		api.GET("/plank-type-presets", a.extHandler.GetPlankTypePresets)
+		api.POST("/sites/:id/compare-plank-types", a.extHandler.ComparePlankTypes)
+		api.POST("/sites/:id/compare-plank-types/sync", a.extHandler.GetPlankTypeComparisonSync)
+
+		// ============================================
+		// 新增：扩展API - 跨时代对比
+		// ============================================
+		api.GET("/modern-bridges", a.extHandler.GetAvailableModernBridges)
+		api.POST("/sites/:id/compare-era", a.extHandler.CompareEra)
+
+		// ============================================
+		// 新增：扩展API - 碳纤维加固仿真
+		// ============================================
+		api.GET("/cfrp-options", a.extHandler.GetCFRPConfigOptions)
+		api.POST("/sites/:id/simulate-cfrp", a.extHandler.SimulateCFRPReinforcement)
+
+		// ============================================
+		// 新增：扩展API - 虚拟漫游
+		// ============================================
+		api.GET("/sites/:id/virtual-walk", a.extHandler.GenerateVirtualWalkPath)
+		api.GET("/sites/:id/adventure-info", a.extHandler.GetAdventureInfo)
 	}
 }
 

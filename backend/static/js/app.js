@@ -13,6 +13,10 @@ import {
     onPanelResize,
 } from './weathering_panel.js';
 
+import {
+    initExtensions,
+} from './extensions.js';
+
 const state = {
     currentSiteId: 1,
     sites: [],
@@ -47,6 +51,7 @@ async function init() {
     initThree(state);
     setupEventListeners(state);
     await loadDashboard(state);
+    initExtensions(state);
 
     setInterval(updateClock, 1000);
     setInterval(() => loadDashboard(state), 30000);

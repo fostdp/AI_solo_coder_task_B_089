@@ -16,6 +16,163 @@ type PlankroadSite struct {
 	RockType        string    `json:"rock_type" db:"rock_type"`
 	WoodType        string    `json:"wood_type" db:"wood_type"`
 	CreatedAt       time.Time `json:"created_at" db:"created_at"`
+
+	// 新增：栈道形式扩展字段（兼容原有数据，默认为standard标准式）
+	PlankType       string    `json:"plank_type,omitempty" db:"plank_type"` // standard, no_pillar, cliff_hugging
+	HasPillar       bool      `json:"has_pillar,omitempty" db:"has_pillar"`
+	CliffAngle      float64   `json:"cliff_angle,omitempty" db:"cliff_angle"`
+	BeamInsertDepth float64   `json:"beam_insert_depth,omitempty" db:"beam_insert_depth"`
+}
+
+// ============================================
+// 新增：栈道形式枚举
+// ============================================
+const (
+	PlankTypeStandard     = "standard"      // 标准式：横梁+立柱
+	PlankTypeNoPillar     = "no_pillar"     // 无柱式：仅横梁悬挑
+	PlankTypeCliffHugging = "cliff_hugging" // 依崖式：贴崖修建
+)
+
+// ============================================
+// 新增：栈道形式结构对比模型
+// ============================================
+type PlankTypeComparison struct {
+	CompareID        int                     `json:"compare_id"`
+	SiteID           int                     `json:"site_id"`
+	BaseType         string                  `json:"base_type"`
+	CompareTypes     []string                `json:"compare_types"`
+	Simulations      map[string]*StructuralSimulation `json:"simulations"` // 每种形式的仿真结果
+	ComparisonResult *PlankCompareResult     `json:"comparison_result"`
+	CreatedAt        time.Time               `json:"created_at"`
+}
+
+type PlankCompareResult struct {
+	BestType      string                     `json:"best_type"`
+	StressRatio   map[string]float64         `json:"stress_ratio"`    // 相对于标准式的应力比
+	DeflectionRatio map[string]float64       `json:"deflection_ratio"`
+	SFComparison  map[string]float64         `json:"sf_comparison"`
+	MaterialUsage map[string]float64         `json:"material_usage"`  // 木材用量
+	Advantages    map[string][]string        `json:"advantages"`
+	Disadvantages map[string][]string        `json:"disadvantages"`
+}
+
+// ============================================
+// 新增：现代悬索桥跨时代对比模型
+// ============================================
+type EraComparison struct {
+	CompareID       int                  `json:"compare_id"`
+	AncientBridge   *AncientBridgeModel  `json:"ancient_bridge"`
+	ModernBridge    *ModernBridgeModel   `json:"modern_bridge"`
+	Span            float64              `json:"span"`
+	ComparisonData  *EraCompareData      `json:"comparison_data"`
+	CreatedAt       time.Time            `json:"created_at"`
+}
+
+type AncientBridgeModel struct {
+	Type           string  `json:"type"` // plank_road
+	PlankType      string  `json:"plank_type"`
+	MaterialWood   string  `json:"material_wood"`
+	MaterialRock   string  `json:"material_rock"`
+	MaxSpan        float64 `json:"max_span"`
+	MaxWoodStress  float64 `json:"max_wood_stress"`
+	MaxRockStress  float64 `json:"max_rock_stress"`
+	SafetyFactor   float64 `json:"safety_factor"`
+	DeflectionMM   float64 `json:"deflection_mm"`
+	ConstructionYear int   `json:"construction_year"`
+}
+
+type ModernBridgeModel struct {
+	Type           string  `json:"type"` // suspension, cable_stayed, box_girder
+	MainMaterial   string  `json:"main_material"` // steel, concrete, composite
+	MaxSpan        float64 `json:"max_span"`
+	CableStrength  float64 `json:"cable_strength_mpa"`
+	DeckStrength   float64 `json:"deck_strength_mpa"`
+	MaxStress      float64 `json:"max_stress"`
+	SafetyFactor   float64 `json:"safety_factor"`
+	DeflectionMM   float64 `json:"deflection_mm"`
+	ConstructionYear int   `json:"construction_year"`
+}
+
+type EraCompareData struct {
+	SpanRatio            float64 `json:"span_ratio"`             // 现代/古代跨度比
+	StrengthRatio        float64 `json:"strength_ratio"`         // 强度比
+	MaterialEfficiency   float64 `json:"material_efficiency"`    // 材料效率(承载力/自重)
+	SafetyMarginRatio    float64 `json:"safety_margin_ratio"`    // 安全储备比
+	ConstructionDifficulty int    `json:"construction_difficulty_ancient"` // 古代施工难度1-10
+	ModernDifficulty     int     `json:"construction_difficulty_modern"`  // 现代施工难度1-10
+	DurabilityYears      map[string]float64 `json:"durability_years"`
+	CostRatio            float64 `json:"cost_ratio"`
+	TechnologicalLeap    string  `json:"technological_leap"`     // 技术跨越描述
+}
+
+// ============================================
+// 新增：碳纤维加固效果仿真模型
+// ============================================
+type CFRPReinforcement struct {
+	ReinforceID    int                  `json:"reinforce_id"`
+	SiteID         int                  `json:"site_id"`
+	OriginalSim    *StructuralSimulation `json:"original_simulation"`
+	ReinforcedSim  *StructuralSimulation `json:"reinforced_simulation"`
+	CFRPConfig     *CFRPConfig          `json:"cfrp_config"`
+	Effectiveness  *CFRPEffectiveness   `json:"effectiveness"`
+	CreatedAt      time.Time            `json:"created_at"`
+}
+
+type CFRPConfig struct {
+	LayerCount      int     `json:"layer_count"`       // 碳纤维层数
+	LayerThickness  float64 `json:"layer_thickness_mm"` // 每层厚度mm
+	Width           float64 `json:"width_mm"`          // 碳纤维布宽度mm
+	ElasticModulus  float64 `json:"elastic_modulus_gpa"` // 弹性模量GPa
+	TensileStrength float64 `json:"tensile_strength_mpa"` // 抗拉强度MPa
+	BondStrength    float64 `json:"bond_strength_mpa"`   // 粘结强度MPa
+	ReinforceMode   string  `json:"reinforce_mode"`     // bottom, side, u_shaped
+	BeamIDs         []int   `json:"beam_ids"`           // 加固的梁号
+}
+
+type CFRPEffectiveness struct {
+	StressReductionPercent    float64 `json:"stress_reduction_percent"`    // 应力降低百分比
+	DeflectionReductionPercent float64 `json:"deflection_reduction_percent"` // 挠度降低百分比
+	SFImprovement             float64 `json:"sf_improvement"`              // 安全系数提升值
+	CrackWidthReduction       float64 `json:"crack_width_reduction_percent"`
+	LifespanExtensionYears    float64 `json:"lifespan_extension_years"`
+	MaterialCost              float64 `json:"material_cost_yuan"`
+	ConstructionCost          float64 `json:"construction_cost_yuan"`
+	CostBenefitRatio          float64 `json:"cost_benefit_ratio"`
+	Recommended               bool    `json:"recommended"`
+}
+
+// ============================================
+// 新增：虚拟漫游数据模型
+// ============================================
+type VirtualWalkPath struct {
+	PathID    int         `json:"path_id"`
+	SiteID    int         `json:"site_id"`
+	Waypoints []Waypoint  `json:"waypoints"`
+	Duration  float64     `json:"duration_seconds"`
+	Length    float64     `json:"length_meters"`
+	HasAudio  bool        `json:"has_audio"`
+	StoryPoints []StoryPoint `json:"story_points"`
+}
+
+type Waypoint struct {
+	X            float64   `json:"x"`
+	Y            float64   `json:"y"`
+	Z            float64   `json:"z"`
+	LookAtX      float64   `json:"look_at_x"`
+	LookAtY      float64   `json:"look_at_y"`
+	LookAtZ      float64   `json:"look_at_z"`
+	FOV          float64   `json:"fov,omitempty"`
+	MoveSpeed    float64   `json:"move_speed,omitempty"`
+	IsNarrow     bool      `json:"is_narrow,omitempty"`    // 是否为窄道，增加惊险感
+	HeightAboveGround float64 `json:"height_above_ground,omitempty"` // 距地面高度
+}
+
+type StoryPoint struct {
+	TimeOffset  float64 `json:"time_offset"`
+	Title       string  `json:"title"`
+	Content     string  `json:"content"`
+	AudioFile   string  `json:"audio_file,omitempty"`
+	PositionID  int     `json:"position_id"`
 }
 
 type SensorReading struct {
